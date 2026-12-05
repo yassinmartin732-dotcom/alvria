@@ -225,6 +225,73 @@ def obtener_noticias_finnhub_cached(ticker: str) -> list:
         return []
 
 
+@st.cache_data(ttl=300)
+def obtener_precio_actual_cached(ticker: str) -> float | None:
+    try:
+        t = yf.Ticker(ticker)
+        hist = t.history(period="5d")
+        if not hist.empty and "Close" in hist:
+            return float(hist["Close"].dropna().iloc[-1])
+        return None
+    except Exception:
+        return None
+
+
+def calcular_posiciones_portafolio(df_trans: pd.DataFrame) -> pd.DataFrame:
+    if df_trans.empty:
+        return pd.DataFrame()
+
+    filas = []
+    for ticker, grupo in df_trans.groupby("ticker"):
+        compras = grupo[grupo["tipo"] == "COMPRA"]
+        ventas = grupo[grupo["tipo"] == "VENTA"]
+
+        cant_comprada = compras["cantidad"].sum() if not compras.empty else 0.0
+        costo_comprado = compras["total"].sum() if not compras.empty else 0.0
+        cant_vendida = ventas["cantidad"].sum() if not ventas.empty else 0.0
+        ingreso_vendido = ventas["total"].sum() if not ventas.empty else 0.0
+
+        cantidad_neta = cant_comprada - cant_vendida
+        if cantidad_neta <= 1e-9:
+            continue
+
+        costo_promedio = (costo_comprado / cant_comprada) if cant_comprada > 0 else 0.0
+        costo_base_actual = costo_promedio * cantidad_neta
+        precio_actual = obtener_precio_actual_cached(ticker)
+
+        if precio_actual is not None:
+            valor_actual = precio_actual * cantidad_neta
+            pnl_usd = valor_actual - costo_base_actual
+            pnl_pct = ((pnl_usd / costo_base_actual) * 100) if costo_base_actual > 0 else 0.0
+        else:
+            valor_actual = costo_base_actual
+            pnl_usd = 0.0
+            pnl_pct = 0.0
+
+        categoria_principal = grupo["categoria"].mode().iloc[0] if not grupo["categoria"].mode().empty else "Otros"
+
+        filas.append(
+            {
+                "Ticker": ticker,
+                "Categoría": categoria_principal,
+                "Cantidad": round(cantidad_neta, 6),
+                "Costo Prom. ($)": round(costo_promedio, 2),
+                "Precio Actual ($)": round(precio_actual, 2) if precio_actual is not None else None,
+                "Costo Base ($)": round(costo_base_actual, 2),
+                "Valor Actual ($)": round(valor_actual, 2),
+                "P&L ($)": round(pnl_usd, 2),
+                "P&L (%)": round(pnl_pct, 2),
+                "Realizado Venta ($)": round(ingreso_vendido, 2),
+            }
+        )
+
+    if not filas:
+        return pd.DataFrame()
+
+    df_pos = pd.DataFrame(filas)
+    return df_pos.sort_values(by="Valor Actual ($)", ascending=False).reset_index(drop=True)
+
+
 def corregir_ticker_inteligente(texto_entrada: str) -> str:
     if not texto_entrada or not texto_entrada.strip():
         return ""
@@ -483,6 +550,7 @@ with tab_chat:
 # --- 2. PORTAFOLIO ---
 with tab_cartera:
     st.subheader("📊 Gestión de Portafolio")
+
     with st.form("form_transaccion"):
         col_f1, col_f2 = st.columns(2)
         with col_f1:
@@ -522,6 +590,7 @@ with tab_cartera:
                 )
                 conn.commit()
                 conn.close()
+                obtener_precio_actual_cached.clear()
                 st.success(f"¡Registrado {t_ticker} con éxito!")
                 st.rerun()
 
@@ -530,8 +599,76 @@ with tab_cartera:
     conn.close()
 
     if not df_transacciones.empty:
+        with st.spinner("Actualizando cotizaciones en vivo..."):
+            df_posiciones = calcular_posiciones_portafolio(df_transacciones)
+
+        if not df_posiciones.empty:
+            valor_mercado_total = df_posiciones["Valor Actual ($)"].sum()
+            costo_base_total = df_posiciones["Costo Base ($)"].sum()
+            pnl_total_usd = valor_mercado_total - costo_base_total
+            pnl_total_pct = ((pnl_total_usd / costo_base_total) * 100) if costo_base_total > 0 else 0.0
+
+            st.markdown("### 📌 Rendimiento en Tiempo Real")
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Valor de Mercado", f"${valor_mercado_total:,.2f}")
+            c2.metric("Costo Base", f"${costo_base_total:,.2f}")
+            c3.metric(
+                "Ganancia / Pérdida no realizada",
+                f"${pnl_total_usd:,.2f}",
+                delta=f"{pnl_total_pct:+.2f}%",
+            )
+
+            st.dataframe(df_posiciones, width="stretch", hide_index=True)
+
+            # Gráfica de distribución por activo (+ efectivo libre si es positivo)
+            labels_pie = df_posiciones["Ticker"].tolist()
+            values_pie = df_posiciones["Valor Actual ($)"].tolist()
+            if efectivo_disponible > 0:
+                labels_pie.append("EFECTIVO LIBRE")
+                values_pie.append(round(efectivo_disponible, 2))
+
+            fig_pie = go.Figure(
+                data=[
+                    go.Pie(
+                        labels=labels_pie,
+                        values=values_pie,
+                        hole=0.45,
+                        textinfo="label+percent",
+                    )
+                ]
+            )
+            fig_pie.update_layout(
+                title="Distribución del Portafolio",
+                template="plotly_dark",
+                height=340,
+                margin=dict(l=10, r=10, t=40, b=10),
+            )
+            st.plotly_chart(fig_pie, width="stretch")
+
         st.markdown("### Historial de Movimientos")
-        st.dataframe(df_transacciones, width="stretch")
+        st.dataframe(df_transacciones, width="stretch", hide_index=True)
+
+        with st.expander("🗑️ Eliminar un movimiento"):
+            opciones_borrar = {
+                f"#{row['id']} | {row['fecha']} | {row['tipo']} {row['cantidad']} {row['ticker']} (${row['total']:,.2f})": int(
+                    row["id"]
+                )
+                for _, row in df_transacciones.iterrows()
+            }
+            seleccion_borrar = st.selectbox(
+                "Selecciona el movimiento a eliminar:",
+                options=list(opciones_borrar.keys()),
+            )
+            if st.button("Eliminar movimiento seleccionado"):
+                id_borrar = opciones_borrar[seleccion_borrar]
+                conn = get_conn()
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM transacciones WHERE id = ?", (id_borrar,))
+                conn.commit()
+                conn.close()
+                obtener_precio_actual_cached.clear()
+                st.success(f"Movimiento #{id_borrar} eliminado.")
+                st.rerun()
 
 # --- 3. MERCADO ---
 with tab_mercado:
