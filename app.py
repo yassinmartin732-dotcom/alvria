@@ -1,128 +1,575 @@
+import os
+import re
+import sqlite3
+from datetime import datetime, timedelta
+
+import pandas as pd
+import plotly.graph_objects as go
+import requests
 import streamlit as st
 import yfinance as yf
-import plotly.graph_objects as go
+from google import genai
 
 # ==========================================
-# 1. CONFIGURACIÓN INICIAL DE LA PÁGINA
+# 1. CONFIGURACIÓN DE PÁGINA
 # ==========================================
+favicon_path = "favicon.png"
+page_icon = favicon_path if os.path.exists(favicon_path) else "⚡"
+
 st.set_page_config(
-    page_title="Alvria — Asistente Financiero Inteligente",
-    page_icon="favicon.png",
+    page_title="Alvria - Asistente Financiero",
+    page_icon=page_icon,
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="auto",
 )
 
 # ==========================================
-# 2. INYECCIÓN DE VERIFICACIÓN Y ESTILOS
+# 2. ESTILOS VISUALES (CSS)
 # ==========================================
-st.markdown("""
-    <head>
-        <meta name="google-site-verification" content="W8K3eTaudR5iibV6knJeUiN1CR4ynzCPtDk98qyr4GQ" />
-    </head>
+st.markdown(
+    """
     <style>
-        .stApp {
-            background-color: #0b0f19;
-            color: #ffffff;
+    .stApp {
+        background-color: #0e1117;
+        color: #e3e3e3;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    [data-testid="stSidebar"] {
+        background-color: #161b22;
+        border-right: 1px solid #30363d;
+    }
+    #MainMenu {visibility: hidden;}
+    footer {visibility: hidden;}
+
+    [data-testid="stSidebar"] [data-testid="stImage"] {
+        background: transparent !important;
+        border: none !important;
+        padding: 5px 0px !important;
+    }
+    [data-testid="stSidebar"] [data-testid="stImage"] img {
+        background: transparent !important;
+        box-shadow: none !important;
+    }
+
+    [data-testid="stMetric"] {
+        background-color: #161b22;
+        border: 1px solid #30363d;
+        padding: 10px 14px;
+        border-radius: 12px;
+    }
+    [data-testid="stMetricValue"] {
+        font-size: 1.3rem !important;
+        font-weight: 600 !important;
+        color: #2f81f7 !important;
+    }
+    [data-testid="stMetricLabel"] {
+        font-size: 0.75rem !important;
+        color: #8b949e !important;
+    }
+
+    .mobile-kpi-row {
+        display: none;
+    }
+
+    @media (max-width: 768px) {
+        .block-container {
+            padding-top: 0.4rem !important;
+            padding-bottom: 1rem !important;
         }
-        sidebar .stSidebar {
-            background-color: #111827;
+        #desktop-kpis, div[data-testid="stHorizontalBlock"]:has(div[data-testid="stMetric"]) {
+            display: none !important;
         }
+        .mobile-kpi-row {
+            display: flex !important;
+            justify-content: space-around;
+            align-items: center;
+            background-color: #161b22;
+            border: 1px solid #30363d;
+            padding: 8px 6px;
+            border-radius: 12px;
+            margin-bottom: 10px;
+            font-size: 0.8rem;
+            color: #8b949e;
+        }
+        .mobile-kpi-row span {
+            color: #2f81f7;
+            font-weight: 600;
+        }
+    }
+
+    .stTabs [data-baseweb="tab-list"] {
+        gap: 4px;
+        background-color: #161b22;
+        padding: 3px;
+        border-radius: 8px;
+        border: 1px solid #30363d;
+        justify-content: center;
+        margin-bottom: 8px;
+    }
+    .stTabs [data-baseweb="tab"] {
+        background-color: transparent;
+        border-radius: 6px;
+        padding: 4px 10px;
+        color: #8b949e;
+        font-weight: 500;
+        border: none;
+        font-size: 0.85rem;
+    }
+    .stTabs [aria-selected="true"] {
+        background-color: #2f81f7 !important;
+        color: #ffffff !important;
+    }
     </style>
-""", unsafe_allow_html=True)
+    """,
+    unsafe_allow_html=True,
+)
 
 # ==========================================
-# 3. BARRA LATERAL (LOGOTIPO Y CONFIGURACIÓN)
+# 3. BASE DE DATOS Y APIs
 # ==========================================
-with st.sidebar:
-    col_v1, col_img, col_v2 = st.columns([1, 6, 1])
-    with col_img:
-        try:
-            st.image("logo_completo.png", width=220)
-        except:
-            st.subheader("💎 Alvria")
-    
-    st.markdown("---")
-    st.header("⚙️ Configuración & Datos")
-    capital_total = st.number_input("Capital Total ($ USD)", min_value=0.0, value=0.0, step=100.0)
-    perfil_riesgo = st.selectbox("Perfil de Riesgo", ["Conservador", "Moderado", "Agresivo"])
+DB_PATH = "portafolio.db"
+
+
+def get_conn():
+    return sqlite3.connect(DB_PATH, check_same_thread=False)
+
+
+def init_db():
+    conn = get_conn()
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS transacciones (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fecha TEXT,
+            ticker TEXT,
+            categoria TEXT,
+            tipo TEXT,
+            cantidad REAL,
+            precio REAL,
+            total REAL
+        )
+        """
+    )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS conversaciones (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            titulo TEXT,
+            fecha TEXT
+        )
+        """
+    )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS mensajes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversacion_id INTEGER,
+            role TEXT,
+            content TEXT,
+            FOREIGN KEY (conversacion_id) REFERENCES conversaciones (id)
+        )
+        """
+    )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS watchlist (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ticker TEXT UNIQUE
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+
+init_db()
+
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY") or "AQ.Ab8RN6L9BPs7guukpVSuGag9z9nf5rZcM9rj1vzOwpR0a9wW7Q"
+FINNHUB_API_KEY = os.environ.get("FINNHUB_API_KEY") or "db9hg7hr01qjv8c5dqfgdb9hg7hr01qjv8c5dqg0"
+FRED_API_KEY = os.environ.get("FRED_API_KEY") or "9d6a4faa5b8d2d16f0213659397123b8"
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL") or "gemini-2.5-flash"
+
+
+@st.cache_data(ttl=3600)
+def obtener_datos_fred_cached(series_id: str) -> str:
+    try:
+        url = (
+            f"https://api.stlouisfed.org/fred/series/observations"
+            f"?series_id={series_id}&api_key={FRED_API_KEY}&file_type=json&sort_order=desc&limit=1"
+        )
+        res = requests.get(url, timeout=5)
+        if res.status_code == 200:
+            obs = res.json().get("observations", [])
+            if obs:
+                return obs[0].get("value", "N/A")
+        return "N/A"
+    except Exception:
+        return "N/A"
+
+
+@st.cache_data(ttl=1800)
+def obtener_noticias_finnhub_cached(ticker: str) -> list:
+    try:
+        hasta_fecha = datetime.now().strftime("%Y-%m-%d")
+        desde_fecha = (datetime.now() - timedelta(days=2)).strftime("%Y-%m-%d")
+        url = (
+            f"https://finnhub.io/api/v1/company-news"
+            f"?symbol={ticker}&from={desde_fecha}&to={hasta_fecha}&token={FINNHUB_API_KEY}"
+        )
+        res = requests.get(url, timeout=5)
+        if res.status_code == 200:
+            return res.json()[:3]
+        return []
+    except Exception:
+        return []
+
+
+def corregir_ticker_inteligente(texto_entrada: str) -> str:
+    if not texto_entrada or not texto_entrada.strip():
+        return ""
+    texto_limpio = texto_entrada.strip().upper()
+    mapa_comun = {
+        "GOOGLLE": "GOOGL",
+        "GOOGLE": "GOOGL",
+        "NVIDIA": "NVDA",
+        "NVIDIAM": "NVDA",
+        "APPLE": "AAPL",
+        "APLE": "AAPL",
+        "TESLA": "TSLA",
+        "AMAZON": "AMZN",
+        "MICROSOFT": "MSFT",
+        "BITCOIN": "BTC-USD",
+        "BITCOING": "BTC-USD",
+        "ETHEREUM": "ETH-USD",
+    }
+    if texto_limpio in mapa_comun:
+        return mapa_comun[texto_limpio]
+    try:
+        client = genai.Client(api_key=GEMINI_API_KEY)
+        prompt_corr = (
+            f"El usuario escribió '{texto_entrada}'. Devuelve ÚNICAMENTE el ticker oficial de bolsa "
+            f"correspondiente (ej: GOOGL, NVDA, AAPL, BTC-USD). No expliques nada, solo el ticker en mayúsculas."
+        )
+        res = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=prompt_corr,
+        )
+        ticker_sugerido = re.sub(r"[^A-Z0-9\-\.]", "", (res.text or "").strip().upper())
+        if ticker_sugerido:
+            t_check = yf.Ticker(ticker_sugerido)
+            if not t_check.history(period="1d").empty:
+                return ticker_sugerido
+    except Exception:
+        pass
+    return texto_limpio
+
 
 # ==========================================
-# 4. CUERPO PRINCIPAL Y PESTAÑAS DE ALVRIA
+# 4. BARRA LATERAL
 # ==========================================
-st.title("Alvria — Asistente Financiero Inteligente")
+logo_completo_path = "logo_completo.png"
+if os.path.exists(logo_completo_path):
+    st.sidebar.image(logo_completo_path, width="stretch")
+else:
+    st.sidebar.markdown("### ⚡ Alvria")
 
-# Pestañas principales de la aplicación
-tab_chat, tab_portafolio, tab_mercado = st.tabs(["💬 Chat", "📊 Portafolio", "📈 Mercado"])
+if st.sidebar.button("➕ New chat", width="stretch"):
+    conn = get_conn()
+    cursor = conn.cursor()
+    fecha_actual = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    cursor.execute(
+        "INSERT INTO conversaciones (titulo, fecha) VALUES (?, ?)",
+        ("Nueva Conversación", fecha_actual),
+    )
+    conn.commit()
+    nuevo_id = cursor.lastrowid
+    conn.close()
+    st.session_state.chat_activo = nuevo_id
+    st.rerun()
 
+st.sidebar.markdown("---")
+st.sidebar.subheader("💬 Recent chats")
+
+conn = get_conn()
+cursor = conn.cursor()
+cursor.execute("SELECT id, titulo, fecha FROM conversaciones ORDER BY id DESC")
+lista_chats = cursor.fetchall()
+conn.close()
+
+bienvenida_amigable = (
+    "✨ **Where should we start?**\n\n"
+    "Hola, soy **Alvria**. Estoy lista para ayudarte con tus inversiones, estructurar metas financieras o resolver tus dudas de forma clara."
+)
+
+if not lista_chats:
+    conn = get_conn()
+    cursor = conn.cursor()
+    fecha_actual = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    cursor.execute(
+        "INSERT INTO conversaciones (titulo, fecha) VALUES (?, ?)",
+        ("Chat Principal", fecha_actual),
+    )
+    conn.commit()
+    chat_inicial_id = cursor.lastrowid
+    cursor.execute(
+        "INSERT INTO mensajes (conversacion_id, role, content) VALUES (?, ?, ?)",
+        (chat_inicial_id, "assistant", bienvenida_amigable),
+    )
+    conn.commit()
+    conn.close()
+
+    conn = get_conn()
+    cursor = conn.cursor()
+    cursor.execute("SELECT id, titulo, fecha FROM conversaciones ORDER BY id DESC")
+    lista_chats = cursor.fetchall()
+    conn.close()
+
+if "chat_activo" not in st.session_state:
+    st.session_state.chat_activo = lista_chats[0][0]
+
+opciones_chats = {f"{chat[1]} (#{chat[0]})": chat[0] for chat in lista_chats}
+ids_ordenados = list(opciones_chats.values())
+nombres_ordenados = list(opciones_chats.keys())
+idx_actual = ids_ordenados.index(st.session_state.chat_activo) if st.session_state.chat_activo in ids_ordenados else 0
+
+chat_seleccionado_nombre = st.sidebar.selectbox(
+    "Seleccionar conversación:",
+    options=nombres_ordenados,
+    index=idx_actual,
+    label_visibility="collapsed",
+)
+st.session_state.chat_activo = opciones_chats[chat_seleccionado_nombre]
+
+st.sidebar.markdown("---")
+st.sidebar.subheader("⚙️ Configuración & Datos")
+capital_input_str = st.sidebar.text_input("Capital Total ($ USD)", "0")
+perfil_input = st.sidebar.selectbox("Perfil de Riesgo", ["Conservador", "Moderado", "Agresivo"])
+
+try:
+    capital_inicial = float(capital_input_str.replace(",", ""))
+except ValueError:
+    capital_inicial = 0.0
+
+fed_rate = obtener_datos_fred_cached("FEDFUNDS")
+treasury_10y = obtener_datos_fred_cached("GS10")
+st.sidebar.caption(f"🌐 Tasa FED: {fed_rate}% | Bono 10Y: {treasury_10y}%")
+
+# ==========================================
+# 5. ÁREA PRINCIPAL Y KPIs
+# ==========================================
+conn = get_conn()
+df_kpi = pd.read_sql_query("SELECT * FROM transacciones", conn)
+conn.close()
+
+total_inversion_calculado = 0.0
+if not df_kpi.empty:
+    total_inversion_calculado = df_kpi.apply(
+        lambda row: row["total"] if row["tipo"] == "COMPRA" else -row["total"], axis=1
+    ).sum()
+
+efectivo_disponible = capital_inicial - total_inversion_calculado
+
+# Recuadro horizontal único (celular)
+st.markdown(
+    f"""
+    <div class="mobile-kpi-row">
+        <div>Capital: <span>${capital_inicial:,.2f}</span></div>
+        <div>Libre: <span>${efectivo_disponible:,.2f}</span></div>
+        <div>Activos: <span>${total_inversion_calculado:,.2f}</span></div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+# Tarjetas completas (PC)
+st.markdown('<div id="desktop-kpis">', unsafe_allow_html=True)
+col_kpi1, col_kpi2, col_kpi3 = st.columns(3)
+with col_kpi1:
+    st.metric(label="💰 Capital", value=f"${capital_inicial:,.2f}")
+with col_kpi2:
+    st.metric(label="💵 Libre", value=f"${efectivo_disponible:,.2f}")
+with col_kpi3:
+    st.metric(label="📊 Activos", value=f"${total_inversion_calculado:,.2f}")
+st.markdown("</div>", unsafe_allow_html=True)
+
+# ==========================================
+# 6. PESTAÑAS DE NAVEGACIÓN
+# ==========================================
+tab_chat, tab_cartera, tab_mercado = st.tabs(["💬 Chat", "📊 Portafolio", "📈 Mercado"])
+
+# --- 1. CHAT ---
 with tab_chat:
-    st.subheader("✨ Where should we start?")
-    st.write(f"Hola, soy **Alvria**. Estoy lista para ayudarte con tus inversiones, estructurar tu capital de **${capital_total:,.2f} USD** bajo un perfil **{perfil_riesgo}**.")
+    conn = get_conn()
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT role, content FROM mensajes WHERE conversacion_id = ? ORDER BY id ASC",
+        (st.session_state.chat_activo,),
+    )
+    mensajes_db = cursor.fetchall()
+    conn.close()
 
-    if "messages" not in st.session_state:
-        st.session_state.messages = []
+    for role, content in mensajes_db:
+        with st.chat_message(role):
+            st.markdown(content)
 
-    for message in st.session_state.messages:
-        with st.chat_message(message["role"]):
-            st.markdown(message["content"])
+    user_prompt = st.chat_input("Type @ or ask Alvria anything...")
+    if user_prompt:
+        conn = get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "INSERT INTO mensajes (conversacion_id, role, content) VALUES (?, ?, ?)",
+            (st.session_state.chat_activo, "user", user_prompt),
+        )
+        cursor.execute(
+            "SELECT titulo FROM conversaciones WHERE id = ?",
+            (st.session_state.chat_activo,),
+        )
+        fila_titulo = cursor.fetchone()
+        if fila_titulo and fila_titulo[0] == "Nueva Conversación":
+            nuevo_titulo = user_prompt[:22] + "..." if len(user_prompt) > 22 else user_prompt
+            cursor.execute(
+                "UPDATE conversaciones SET titulo = ? WHERE id = ?",
+                (nuevo_titulo, st.session_state.chat_activo),
+            )
+        conn.commit()
+        conn.close()
 
-    if prompt := st.chat_input("Escribe tu consulta financiera..."):
-        st.session_state.messages.append({"role": "user", "content": prompt})
         with st.chat_message("user"):
-            st.markdown(prompt)
+            st.markdown(user_prompt)
 
         with st.chat_message("assistant"):
-            if capital_total == 0:
-                respuesta = "Para darte una recomendación precisa, por favor define primero tu **Capital Total** en la barra lateral de la izquierda."
+            with st.spinner("Analizando..."):
+                try:
+                    client = genai.Client(api_key=GEMINI_API_KEY)
+                    resumen_transacciones = (
+                        df_kpi.to_string(index=False) if not df_kpi.empty else "Sin transacciones."
+                    )
+                    system_instruction = (
+                        "Te llamas Alvria. Eres una IA financiera con motor cuantitativo avanzado, "
+                        "pero con una interfaz humana, natural y amigable.\n\n"
+                        "REGLAS INTELIGENTES DE COMPORTAMIENTO:\n"
+                        "1. ADAPTACIÓN DE TONO Y TOLERANCIA A ERRATAS: Entiende la intención del usuario "
+                        "aunque escriba nombres con faltas de ortografía (ej: 'googlle', 'nvidiam').\n"
+                        "2. PLANIFICACIÓN DE METAS: Si menciona una meta (viaje, auto, ahorro), calcula montos "
+                        "mensuales y activos sugeridos.\n"
+                        "3. EVALUACIÓN DE RIESGO: Si pregunta sobre el riesgo de su dinero, usa un diagnóstico "
+                        "visual con semáforo (🟢 RIESGO BAJO, 🟡 RIESGO MODERADO, 🔴 RIESGO ALTO).\n"
+                        "4. MODO DIDÁCTICO: Si pide explicaciones sencillas, usa peras y manzanas sin lenguaje técnico.\n\n"
+                        f"Datos del usuario: Capital Total: ${capital_inicial:,.2f} USD, "
+                        f"Efectivo Libre: ${efectivo_disponible:,.2f} USD, Perfil: {perfil_input}.\n"
+                        f"Datos Macroeconómicos: Tasa FED: {fed_rate}%, Bono 10Y: {treasury_10y}%.\n"
+                        f"Movimientos del usuario:\n{resumen_transacciones}"
+                    )
+                    response = client.models.generate_content(
+                        model=GEMINI_MODEL,
+                        contents=user_prompt,
+                        config={"system_instruction": system_instruction},
+                    )
+                    ai_response = response.text or "No se recibió respuesta del modelo."
+                    st.markdown(ai_response)
+
+                    conn = get_conn()
+                    cursor = conn.cursor()
+                    cursor.execute(
+                        "INSERT INTO mensajes (conversacion_id, role, content) VALUES (?, ?, ?)",
+                        (st.session_state.chat_activo, "assistant", ai_response),
+                    )
+                    conn.commit()
+                    conn.close()
+                except Exception as e:
+                    st.error(f"Error: {e}")
+
+# --- 2. PORTAFOLIO ---
+with tab_cartera:
+    st.subheader("📊 Gestión de Portafolio")
+    with st.form("form_transaccion"):
+        col_f1, col_f2 = st.columns(2)
+        with col_f1:
+            t_ticker_input = st.text_input("Ticker", value="", placeholder="Ej: AAPL, NVDA")
+            t_categoria = st.selectbox(
+                "Categoría", ["Tecnología", "Criptomonedas", "ETFs / Índices", "Otros"]
+            )
+        with col_f2:
+            t_tipo = st.selectbox("Operación", ["COMPRA", "VENTA"])
+            t_cantidad = st.number_input("Cantidad", min_value=0.01, value=1.0)
+        t_precio = st.number_input("Precio por unidad ($ USD)", min_value=0.01, value=100.0)
+        submitted = st.form_submit_button("➕ Registrar Inversión")
+
+        if submitted:
+            if not t_ticker_input.strip():
+                st.warning("Ingresa un símbolo.")
             else:
-                respuesta = f"Analizando tu consulta bajo tu perfil **{perfil_riesgo}** y tu capital disponible de **${capital_total:,.2f} USD**:\n\n"
-                if perfil_riesgo == "Conservador":
-                    respuesta += "- Te sugiero destinar un 70% a renta fija de bajo riesgo y 30% a fondos indexados estables."
-                elif perfil_riesgo == "Moderado":
-                    respuesta += "- Te sugiero una distribución equilibrada: 50% en acciones sólidas, 30% en renta fija y 20% en criptoactivos o activos de crecimiento."
-                else:
-                    respuesta += "- Al ser un perfil agresivo, puedes enfocar un 60% en oportunidades de alto crecimiento (acciones tecnológicas/innovación) y 40% en diversificación táctica."
-            
-            st.markdown(respuesta)
-            st.session_state.messages.append({"role": "assistant", "content": respuesta})
-
-with tab_portafolio:
-    st.subheader("📊 Rastreador de Portafolio")
-    st.info("Aquí podrás registrar tus activos y visualizar el rendimiento de tu capital en tiempo real.")
-    st.write(f"**Capital asignado al portafolio:** ${capital_total:,.2f} USD")
-
-with tab_mercado:
-    st.subheader("📈 Mercado en Tiempo Real")
-    st.write("Consulta el precio actual y el historial de acciones o criptomonedas (ej. `AAPL`, `TSLA`, `BTC-USD`, `NVDA`).")
-    
-    # Buscador de tickers
-    ticker_symbol = st.text_input("Símbolo del Activo (Ticker):", value="AAPL").upper()
-    
-    if ticker_symbol:
-        try:
-            ticker_data = yf.Ticker(ticker_symbol)
-            hist = ticker_data.history(period="1mo")
-            
-            if not hist.empty:
-                current_price = hist['Close'].iloc[-1]
-                prev_price = hist['Close'].iloc[-2]
-                change = ((current_price - prev_price) / prev_price) * 100
-                
-                col1, col2 = st.columns(2)
-                col1.metric(label=f"Precio Actual ({ticker_symbol})", value=f"${current_price:,.2f} USD", delta=f"{change:.2f}%")
-                
-                # Gráfico de la cotización
-                fig = go.Figure()
-                fig.add_trace(go.Scatter(x=hist.index, y=hist['Close'], mode='lines', name='Cierre', line=dict(color='#00d26a', width=2)))
-                fig.update_layout(
-                    title=f"Comportamiento Histórico (Último Mes) - {ticker_symbol}",
-                    xaxis_title="Fecha",
-                    yaxis_title="Precio (USD)",
-                    plot_bgcolor='#0b0f19',
-                    paper_bgcolor='#0b0f19',
-                    font=dict(color='white')
+                t_ticker = corregir_ticker_inteligente(t_ticker_input)
+                total_operacion = t_cantidad * t_precio
+                fecha_actual = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                conn = get_conn()
+                cursor = conn.cursor()
+                cursor.execute(
+                    """
+                    INSERT INTO transacciones (fecha, ticker, categoria, tipo, cantidad, precio, total)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        fecha_actual,
+                        t_ticker,
+                        t_categoria,
+                        t_tipo,
+                        t_cantidad,
+                        t_precio,
+                        total_operacion,
+                    ),
                 )
-                st.plotly_chart(fig, use_container_width=True)
-            else:
-                st.warning("No se encontraron datos para este símbolo. Intenta con otro (ej. AAPL, MSFT, TSLA).")
-        except Exception as e:
-            st.error(f"Error al obtener los datos del mercado: {e}")
+                conn.commit()
+                conn.close()
+                st.success(f"¡Registrado {t_ticker} con éxito!")
+                st.rerun()
+
+    conn = get_conn()
+    df_transacciones = pd.read_sql_query("SELECT * FROM transacciones ORDER BY id DESC", conn)
+    conn.close()
+
+    if not df_transacciones.empty:
+        st.markdown("### Historial de Movimientos")
+        st.dataframe(df_transacciones, width="stretch")
+
+# --- 3. MERCADO ---
+with tab_mercado:
+    st.subheader("📈 Análisis de Mercado")
+    ticker_input_plot = st.text_input(
+        "Buscar Ticker", value="", placeholder="Escribe un activo (ej. nvda, tesla)"
+    )
+    if st.button("🔍 Consultar Activo"):
+        if not ticker_input_plot.strip():
+            st.warning("Escribe un símbolo válido.")
+        else:
+            try:
+                with st.spinner("Buscando datos..."):
+                    ticker_plot = corregir_ticker_inteligente(ticker_input_plot)
+                    df_ticker = yf.Ticker(ticker_plot).history(period="3mo")
+                    if not df_ticker.empty:
+                        fig = go.Figure()
+                        fig.add_trace(
+                            go.Scatter(
+                                x=df_ticker.index,
+                                y=df_ticker["Close"],
+                                line=dict(color="#2f81f7", width=2),
+                                name=ticker_plot,
+                            )
+                        )
+                        fig.update_layout(
+                            template="plotly_dark",
+                            height=400,
+                            margin=dict(l=10, r=10, t=10, b=10),
+                        )
+                        st.plotly_chart(fig, width="stretch")
+                    else:
+                        st.warning("No se encontraron datos.")
+
+                    noticias = obtener_noticias_finnhub_cached(ticker_plot)
+                    if noticias:
+                        st.markdown("### 📰 Noticias Recientes")
+                        for n in noticias:
+                            st.markdown(f"• [{n.get('headline')}]({n.get('url')})")
+            except Exception as e:
+                st.error(f"Error: {e}")
