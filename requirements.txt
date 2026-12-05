@@ -2,7 +2,28 @@ streamlit
 yfinance
 pandas
 numpy
+requests
 plotly
 google-genai
-requests
 Pillow
+```[cite: 12, 13]
+
+### 2. `render.yaml`
+```yaml
+services:
+  - type: web
+    name: alvria-ia
+    env: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: streamlit run app.py --server.port $PORT --server.address 0.0.0.0 --server.headless true
+```[cite: 12]
+
+---
+
+### Pasos finales para actualizar todo en GitHub y Render
+* Reemplaza el contenido de `requirements.txt` en GitHub con el bloque de arriba y haz *commit*[cite: 12].
+* Reemplaza el contenido de `render.yaml` en GitHub con el bloque de arriba y haz *commit*[cite: 12].
+* Verifica que `app.py` ya tenga la versión completa y que los nombres de `favicon.png` y `logo_completo.png` coincidan exactamente en mayúsculas/minúsculas con los archivos de tu repositorio[cite: 9, 12].
+* Espera a que Render termine de compilar y pasar a **Live** (y si quieres manejar tus API keys de forma más segura, agrégales sus variables en **Environment** dentro de Render)[cite: 13].
+
+Avísame cuando hagas el *commit* y revisamos si Render levanta sin errores.
